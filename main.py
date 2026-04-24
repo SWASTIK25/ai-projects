@@ -1,90 +1,72 @@
+import os
+from operator import itemgetter
 from dotenv import load_dotenv
-
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.messages import HumanMessage
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_pinecone import PineconeVectorStore
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.runnables import RunnablePassthrough
 load_dotenv()
 
-from langchain.chat_models import init_chat_model
-from langchain.tools import tool
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-from langsmith import traceable
+print("Loading environment variables...")
 
-MAX_ITERATIONS = 5
-MODEL = "qwen3.5:9b"
+embaddings = OpenAIEmbeddings()
+llm = ChatOpenAI(model= "gpt-3.5-turbo", temperature=0, openai_api_key=os.environ.get("OPENAI_API_KEY"))
+vector_store = PineconeVectorStore.from_existing_index(
+    embedding=embaddings,
+    index_name=os.environ.get("INDEX_NAME")
+)
+retriever = vector_store.as_retriever(search_kwargs={"k": 3})
+prompt_template  = ChatPromptTemplate.from_template(
+"""You are a helpful assistant that answers questions based on the following
+context:{context}
+Question: {question}
+provide a detailed answer:""")
 
+def format_docs(docs):
+    """Formats the retrieved documents into a string."""
+    return "\n\n".join(doc.page_content for doc in docs)
 
-@tool
-def get_product_price(product: str) -> float:
-    """Look up the price of a product in the catalog."""
-    print(f"Looking up price for {product}...")
-    prices = {"laptop": 999.99, "phone": 499.99, "headphones": 199.99}
-    return prices.get(product, 0.0)
-
-
-@tool
-def get_product_availability(price: float, discount_tier: str) -> float:
-    """Apply a discount tier to the price and return the discounted price.
-    available discount tiers are "gold","silver" and "bronze"."""
-
-    print(f"Applying discount for {discount_tier} tier...")
-
-    discount_percentage = {"bronze": 0.05, "silver": 0.10, "gold": 0.15}
-    discount = discount_percentage.get(discount_tier, 0.0)
-    discounted_price = price * (1 - discount)
-    return discounted_price
+def answer_question(question):
+    """Answers a question using the retrieved documents."""
+    docs = retriever.get_relevant_documents(question)
+    context = format_docs(docs)
+    prompt = prompt_template.format(context=context, question=question)
+    response = llm(prompt)
+    return response.content    
 
 
-@traceable(name="LangChain Shopping Agent")
-def run_agent(query: str):
-    tools = [get_product_price, get_product_availability]
-    tool_dect = {tool.name: tool for tool in tools}
-    llm = init_chat_model(f"ollama:{MODEL}", temperature=0)
-    llm_with_toolskit = llm.bind_tools(tools)
-    print("Running agent...")
-    print(f"Query: {query}")
-    print("=" * 60)
-    messages = [
-        SystemMessage(
-            "You are a helpful shopping assistant. "
-            "you have access to a product catalog and can apply discounts based on customer loyalty tiers. "
-            "STRICT RULES - you must follow these eactly: \n"
-            "1. Never guess or assume any product price. "
-            "you MUST call get_product_price first to get the real price.\n"
-            "2. Only call apply_discount AFTER you have received a price from get_product_price. pass the exact price. \n"
-            "return by get_product_rpice - do NOT pass a made-up number. \n"
-            "3. Only apply one discount tier per product. \n"
-            "4. Never calcualt ediscount manually. Always use the get_product_availability tool to apply the discount. \n"
-        ),
-        HumanMessage(query),
-    ]
-    for _ in range(MAX_ITERATIONS):
-        response = llm_with_toolskit.invoke(messages)
-        print(f"Agent: {response.text}")
-        if response.tool_calls:
-            print(f"Tool call detected: {response.tool_calls}")
-            for tool_call in response.tool_calls:
-                tool_name = tool_call["name"]
-                tool_args = tool_call["args"]
-                tool_id = tool_call["id"]
-                tool_func = tool_dect.get(tool_name)
-                print(f"Tool call detected: {tool_name} with args {tool_args}")
-                tool_to_use = tool_dect.get(tool_name)
-                if tool_to_use is None:
-                    print(f"Tool {tool_name} not found.")
-                    continue
-                observation = tool_to_use.invoke(tool_args)
-                print(f"Tool {tool_name} returned: {observation}")
-                messages.append(response)
-                messages.append(ToolMessage(content=observation, tool_call_id=tool_id))
-        else:
-            print("No more tool calls. Agent has completed its task.")
-            break
-    print("Error: Agent did not complete the task within the maximum iterations. ")
-    return None 
+# Implementatoin 2: with LCEL(LangChain Execution Language)
+def create_retrieval_chain_with_lcel():
+    """
+    Create a retrieval chain using LCEL (LangChain Expression Language).
+    Returns a chain that can be invoked with {"question": "..."}
 
-def main():
-    print("Fatching data....")
-    run_agent('What is the price of a laptop after applying a gold discount?')
-   
-
+    Advantages over non-LCEL approach:
+    - Declarative and composable: Easy to chain operations with pipe operator (|)
+    - Built-in streaming: chain.stream() works out of the box
+    - Built-in async: chain.ainvoke() and chain.astream() available
+    - Batch processing: chain.batch() for multiple inputs
+    - Type safety: Better integration with LangChain's type system
+    - Less code: More concise and readable
+    - Reusable: Chain can be saved, shared, and composed with other chains
+    - Better debugging: LangChain provides better observability tools
+    """
+    retrieval_chain = (
+        RunnablePassthrough.assign(
+            context=itemgetter("question") | retriever | format_docs
+        )
+        | prompt_template
+        | llm
+        | StrOutputParser()
+    )
+    return retrieval_chain
 
 if __name__ == "__main__":
-    main()
+    print("Retrieving relevant documents from Pinecone...")
+    question = "what is promotion T&C of the company?"
+    chain_with_lcel = create_retrieval_chain_with_lcel()
+    answer = chain_with_lcel.invoke({"question": question})
+    print(f"Question: {question}")
+    print(f"Answer: {answer}")
